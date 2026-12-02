@@ -17,6 +17,8 @@ Item {
   property string branch: ""
   property double selectedJobId: 0
   property double nowMs: 0
+  // Whether running marks turn: only while the panel is open.
+  property bool turning: false
 
   property color foreground: Commons.Color.foreground
   property color dim: Util.alpha(foreground, 0.62)
@@ -239,10 +241,20 @@ Item {
             }
 
             Glyph {
+              id: jobGlyph
               x: detail.place(detail.inset, width)
               anchors.verticalCenter: parent.verticalCenter
               color: detail.colorFor(jobLine.job.state)
               text: detail.glyphFor(jobLine.job.state, jobLine.modelData.queued)
+              opacity: jobLine.job.state === "active" ? 0 : 1
+            }
+            RunningMark {
+              anchors.centerIn: jobGlyph
+              width: Math.round(Style.font.bodySmall * 0.75)
+              height: width
+              color: detail.colorFor("active")
+              turning: detail.turning
+              visible: jobLine.job.state === "active"
             }
             Label {
               x: detail.place(detail.labelLeft, width)
@@ -374,10 +386,20 @@ Item {
         width: content.width
         height: detail.stepHeight
         Glyph {
+          id: stepGlyph
           x: detail.place(detail.inset, width)
           anchors.verticalCenter: parent.verticalCenter
           color: detail.colorFor(stepLine.modelData.state)
           text: detail.glyphFor(stepLine.modelData.state, true)
+          opacity: stepLine.modelData.state === "active" ? 0 : 1
+        }
+        RunningMark {
+          anchors.centerIn: stepGlyph
+          width: Math.round(Style.font.bodySmall * 0.75)
+          height: width
+          color: detail.colorFor("active")
+          turning: detail.turning
+          visible: stepLine.modelData.state === "active"
         }
         Label {
           x: detail.place(detail.labelLeft, width)

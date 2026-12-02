@@ -2,13 +2,13 @@
 .import "Timeline.js" as Timeline
 
 // Everything here is a pure function over plain data, so it can be tested with
-// node. Service.qml owns the processes and files, Panel.qml owns the pixels.
+// node. Service.qml owns the processes and files, ViewModel.js works out what
+// the views show, and Panel.qml owns the pixels.
 // All GitHub data is untrusted: it is bounded and validated on the way in.
 
 var RULES = ["watched", "failures", "all"]
 var MAX_REPOS = 50
 var MAX_RECENT = 50
-var MAX_SEGMENTS = 14
 var MAX_STEPS = 60
 var MAX_BASELINES = 50
 var RECENT_WINDOW_MS = 24 * 3600 * 1000
@@ -19,7 +19,7 @@ function cp(code) { return String.fromCodePoint(code) }
 
 var GLYPHS = {
   idle: cp(0xF040D),      // play-circle-outline
-  running: cp(0xF0772),   // loading
+  running: cp(0xF006A),   // autorenew
   queued: cp(0xF0150),    // clock-outline
   waiting: cp(0xF03E6),   // pause-circle-outline
   passed: cp(0xF05E1),    // check-circle-outline
@@ -27,17 +27,28 @@ var GLYPHS = {
   cancelled: cp(0xF073A), // cancel
   other: cp(0xF05E1),
   bell: cp(0xF009A),
-  bellOff: cp(0xF009C),
   problem: cp(0xF002A)    // alert-outline
 }
 
 // ---------- GitHub requests ----------
 
-var RUN_FIELDS = "{id,name,title:.display_title,status,conclusion,branch:.head_branch,"
+// A commit message can be any length, so only the start of its first line comes
+// over, and the end of that line, where a squashed title names its pull request.
+// A pull request counts only when it is into this run's own repo: a run in a fork
+// can list the upstream pull request, whose number means nothing here.
+var RUN_FIELDS = "(((.head_commit.message|strings) // \"\")|split(\"\\n\")[0]) as $line|"
+  + "{id,name,title:.display_title,status,conclusion,branch:.head_branch,"
   + "actor:.actor.login,trigger:.triggering_actor.login,url:.html_url,created:.created_at,"
-  + "started:.run_started_at,updated:.updated_at,attempt:.run_attempt,sha:.head_sha}"
+  + "started:.run_started_at,updated:.updated_at,attempt:.run_attempt,sha:.head_sha,"
+  + "commit:$line[0:300],commitEnd:$line[-16:],"
+  + "pr:(.repository.id as $r|[.pull_requests[]?|select(.base.repo.id==$r)|.number]|first),"
+  + "avatar:.actor.avatar_url}"
+// The step counts and the running step are over all of a job's steps, not only
+// the window of them that comes over.
 var JOB_FIELDS = "id,name,status,conclusion,started:.started_at,completed:.completed_at,"
-  + "step:([.steps[]?|select(.conclusion==\"failure\")|.name]|first)"
+  + "step:([.steps[]?|select(.conclusion==\"failure\")|.name]|first),"
+  + "stepsDone:([.steps[]?|select(.status==\"completed\")]|length),"
+  + "stepNow:([.steps[]?|select(.status==\"in_progress\")|.name]|first)"
 // A job can have hundreds of steps, so GitHub's side keeps only the window shown:
 // MAX_STEPS around the first failed step, else the running one, else the first.
 // Sending them all could push a big run past MAX_RESPONSE_CHARS and lose it whole.
@@ -228,9 +239,26 @@ function safeUrl(value) {
   return url.length <= 500 && /^https:\/\/github\.com\/[A-Za-z0-9_.\-\/?=&%#]+$/.test(url) ? url : ""
 }
 
+// GitHub's own avatar host only, asked for a picture the size it is drawn at.
+function avatarUrl(value) {
+  var url = typeof value === "string" ? value : ""
+  if (url.length > 200 || !/^https:\/\/avatars\.githubusercontent\.com\/u\/\d+(\?v=\d+)?$/.test(url)) return ""
+  return url + (url.indexOf("?") < 0 ? "?" : "&") + "s=40"
+}
+
+// The run's pull request, else the one its commit's first line names: a merge
+// commit's "Merge pull request #12 from …" at its start, or a squashed
+// "Title (#12)" at its `end`, which a long line's `commit` has lost.
+function pullRequest(value, commit, end) {
+  if (Number.isSafeInteger(value) && value > 0) return value
+  var match = /^Merge pull request #(\d{1,9})\b/.exec(commit) || /\(#(\d{1,9})\)$/.exec(end)
+  return match ? parseInt(match[1], 10) : 0
+}
+
 function normalizeRun(raw, repo) {
   if (!raw || typeof raw !== "object" || !Number.isSafeInteger(raw.id) || raw.id <= 0) return null
   var created = stamp(raw.created)
+  var commit = text(raw.commit)
   return {
     key: repo + "#" + raw.id,
     repo: repo,
@@ -247,7 +275,10 @@ function normalizeRun(raw, repo) {
     started: stamp(raw.started) || created,
     updated: stamp(raw.updated),
     attempt: Number.isSafeInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : 1,
-    sha: commitSha(raw.sha)
+    sha: commitSha(raw.sha),
+    commit: commit,
+    pr: pullRequest(raw.pr, commit, text(typeof raw.commitEnd === "string" ? raw.commitEnd.slice(-32) : "", 32)),
+    avatar: avatarUrl(raw.avatar)
   }
 }
 
@@ -293,23 +324,6 @@ function jobState(job) {
   return job.status === "in_progress" ? "active" : "idle"
 }
 
-var SEGMENT_RANK = { done: 0, idle: 1, active: 2, failed: 3 }
-
-// One block per job, up to `max`. A huge matrix shares blocks, and a block shows
-// the most urgent job it stands for, so a single failure never disappears.
-function segments(states, max) {
-  if (states.length <= max) return states
-  var out = []
-  for (var i = 0; i < max; i++) {
-    var worst = "done"
-    var end = Math.floor((i + 1) * states.length / max)
-    for (var j = Math.floor(i * states.length / max); j < end; j++)
-      if (SEGMENT_RANK[states[j]] > SEGMENT_RANK[worst]) worst = states[j]
-    out.push(worst)
-  }
-  return out
-}
-
 function normalizeSteps(raw) {
   var list = Array.isArray(raw) ? raw.slice(0, 1000) : []
   var out = []
@@ -337,6 +351,7 @@ function jobSummary(json) {
   for (var i = 0; i < raw.length; i++) {
     var item = raw[i] || {}
     var steps = normalizeSteps(item.steps)
+    var stepTotal = Number.isSafeInteger(item.stepTotal) ? Math.max(item.stepTotal, steps.length) : steps.length
     var job = {
       id: Number.isSafeInteger(item.id) && item.id > 0 ? item.id : 0,
       name: text(item.name) || "job",
@@ -346,7 +361,10 @@ function jobSummary(json) {
       completed: stamp(item.completed),
       step: text(item.step),
       steps: Timeline.stepWindow(steps, MAX_STEPS).steps,
-      stepTotal: Number.isSafeInteger(item.stepTotal) ? Math.max(item.stepTotal, steps.length) : steps.length
+      stepTotal: stepTotal,
+      stepsDone: Number.isSafeInteger(item.stepsDone) ? Math.max(0, Math.min(item.stepsDone, stepTotal))
+        : steps.filter(function(step) { return step.status === "completed" }).length,
+      stepNow: text(item.stepNow) || (steps.filter(function(step) { return step.status === "in_progress" })[0] || {}).name || ""
     }
     job.state = jobState(job)
     if (job.status === "completed") finished++
@@ -359,8 +377,7 @@ function jobSummary(json) {
     total: total,
     finished: finished,
     left: Math.max(0, total - finished),
-    failed: failed,
-    segments: segments(jobs.map(function(job) { return job.state }), MAX_SEGMENTS)
+    failed: failed
   }
 }
 
@@ -713,95 +730,6 @@ function estimate(run, samples, now) {
   var typical = median(pool.map(function(sample) { return sample.ms }))
   var remaining = typical - (now - run.started)
   return { remainingMs: Math.abs(remaining), typicalMs: typical, over: remaining < 0 }
-}
-
-// ---------- What the views show ----------
-
-function activeRuns(state, live) {
-  var out = []
-  for (var i = 0; i < state.repos.length; i++) {
-    var runs = live[state.repos[i].name] || []
-    for (var j = 0; j < runs.length; j++)
-      if (!state.mineOnly || isMine(runs[j], state.me) || state.watched[runs[j].key]) out.push(runs[j])
-  }
-  return out
-}
-
-// Runs of one commit sit together under a row naming it. A commit with a single
-// run looks like any other run.
-function runRows(state, live, jobs, expandedKey) {
-  var rows = []
-  function addRun(run) {
-    var summary = jobs[run.key] || null
-    var open = expandedKey === run.key
-    var failing = !!summary && summary.failed.length > 0
-    rows.push({ type: "run", key: run.key, run: run, summary: summary, open: open, failing: failing,
-                watched: !!state.watched[run.key], display: failing ? "failed" : phase(run) })
-    if (!open) return
-    rows.push({ type: "detail", key: run.key + ":detail", run: run, summary: summary })
-    rows.push({ type: "actions", key: run.key + ":actions", run: run })
-  }
-  for (var i = 0; i < state.repos.length; i++) {
-    var repo = state.repos[i].name
-    var runs = activeRuns({ repos: [state.repos[i]], mineOnly: state.mineOnly, me: state.me, watched: state.watched }, live)
-    if (runs.length === 0) continue
-    rows.push({ type: "header", key: "header:" + repo, title: repo, count: String(runs.length) })
-    var bySha = {}
-    for (var j = 0; j < runs.length; j++)
-      if (runs[j].sha) (bySha[runs[j].sha] = bySha[runs[j].sha] || []).push(runs[j])
-    for (var r = 0; r < runs.length; r++) {
-      var group = bySha[runs[r].sha] || []
-      if (group.length < 2) {
-        addRun(runs[r])
-      } else if (group[0] === runs[r]) {
-        rows.push({ type: "commit", key: "commit:" + repo + "@" + runs[r].sha, sha: runs[r].sha.slice(0, 7),
-                    title: group[0].title, count: group.length })
-        group.forEach(addRun)
-      }
-    }
-  }
-  return rows
-}
-
-function recentRows(state) {
-  var rows = state.recent.filter(function(row) { return !state.mineOnly || isMine(row, state.me) })
-  return rows.map(function(row) { return { type: "recent", key: "recent:" + row.key + ":" + row.finished, recent: row } })
-}
-
-function repoRows(state, choices, filter, errors) {
-  var query = String(filter || "").trim().toLowerCase()
-  var subscribed = {}
-  for (var i = 0; i < state.repos.length; i++) subscribed[state.repos[i].name.toLowerCase()] = true
-  if (!query) {
-    return state.repos.map(function(repo) {
-      return { type: "repo", key: "repo:" + repo.name, repo: repo.name, rule: repo.rule, error: errors[repo.name] || "" }
-    })
-  }
-  var picks = (choices || []).filter(function(name) {
-    return !subscribed[name.toLowerCase()] && name.toLowerCase().indexOf(query) >= 0
-  }).slice(0, 10)
-  // A repo outside your recent list can still be added by its full name.
-  var typed = String(filter).trim()
-  if (validRepo(typed) && !subscribed[query] && picks.map(function(n) { return n.toLowerCase() }).indexOf(query) < 0)
-    picks.unshift(typed)
-  return picks.map(function(name) { return { type: "choice", key: "choice:" + name, repo: name } })
-}
-
-function barState(input) {
-  if (input.unseen > 0) return { state: "failed", count: input.unseen }
-  if (input.waiting > 0) return { state: "waiting", count: input.waiting }
-  if (input.problem) return { state: "problem", count: 0 }
-  if (input.active > 0) return { state: input.watchedActive > 0 ? "watching" : "running", count: input.active }
-  return { state: "quiet", count: 0 }
-}
-
-function barLabel(bar, vertical) {
-  var glyph = bar.state === "failed" ? GLYPHS.failed
-    : bar.state === "waiting" ? GLYPHS.waiting
-    : bar.state === "problem" ? GLYPHS.problem
-    : GLYPHS.idle
-  if (vertical || bar.count === 0) return glyph
-  return glyph + " " + bar.count + (bar.state === "watching" ? " " + GLYPHS.bell : "")
 }
 
 // ---------- Formatting ----------

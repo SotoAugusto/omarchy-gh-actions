@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import "Hub.js" as Hub
 import "Model.js" as Model
+import "ViewModel.js" as ViewModel
 
 // The one instance that talks to GitHub, however many bars are on screen. It
 // polls through the GitHub CLI, keeps what you subscribed to and watch on disk,
@@ -47,10 +48,10 @@ Item {
   property bool autoWatchMine: true
   property int pollIntervalSec: 20
 
-  readonly property var activeRuns: Model.activeRuns(st, live)
+  readonly property var activeRuns: ViewModel.activeRuns(st, live)
   readonly property int watchedActive: activeRuns.filter(function(run) { return !!st.watched[run.key] }).length
   readonly property int waitingWatched: activeRuns.filter(function(run) { return !!st.watched[run.key] && run.status === "waiting" }).length
-  readonly property var barModel: Model.barState({
+  readonly property var barModel: ViewModel.barState({
     unseen: Object.keys(st.unseen).length,
     waiting: waitingWatched,
     problem: problem,

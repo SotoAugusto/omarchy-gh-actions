@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "ViewModel.js" as ViewModel
 import "Timeline.js" as Timeline
 
 // The panel: running runs, what recently finished, and your subscriptions. All
@@ -48,9 +49,9 @@ Panel {
 
   readonly property var rows: {
     if (!service || blockedBy) return []
-    if (tab === "running") return Model.runRows(st, service.live, service.jobs, expandedKey)
-    if (tab === "recent") return Model.recentRows(st)
-    return Model.repoRows(st, service.repoChoices, filterText, service.repoErrors)
+    if (tab === "running") return ViewModel.runRows(st, service.live, service.jobs, expandedKey)
+    if (tab === "recent") return ViewModel.recentRows(st)
+    return ViewModel.repoRows(st, service.repoChoices, filterText, service.repoErrors)
   }
   readonly property var selectable: rows.filter(function(row) {
     return row.type === "run" || row.type === "recent" || row.type === "repo" || row.type === "choice"
@@ -100,15 +101,7 @@ Panel {
     if (display === "failed") return root.urgent
     if (display === "passed") return root.success
     if (display === "waiting") return root.warning
-    if (display === "running") return root.accent
     return root.dim
-  }
-
-  function segmentColor(state) {
-    if (state === "done") return root.success
-    if (state === "failed") return root.urgent
-    if (state === "active") return root.accent
-    return Util.alpha(root.foreground, 0.2)
   }
 
   function setTab(name) {
@@ -267,30 +260,6 @@ Panel {
     height: side
     horizontalAlignment: Text.AlignHCenter
     verticalAlignment: Text.AlignVCenter
-    RotationAnimation on rotation {
-      from: 0
-      to: 360
-      duration: Style.duration(1200)
-      loops: Animation.Infinite
-      running: display === "running" && root.opened && !Style.reduceMotion
-    }
-  }
-
-  component SegmentBar: Row {
-    id: segmentBar
-    // Not "states": every Item has a states list, and the Repeater inside
-    // would read its own (always empty) one instead of this.
-    property var segments: []
-    spacing: Style.space(2)
-    Repeater {
-      model: segmentBar.segments
-      Rectangle {
-        required property string modelData
-        width: Style.space(7)
-        height: Style.space(9)
-        color: root.segmentColor(modelData)
-      }
-    }
   }
 
   component HeaderRow: Item {
@@ -316,164 +285,6 @@ Panel {
       text: entry ? entry.count : ""
       foreground: root.foreground
       fontFamily: root.fontFamily
-    }
-  }
-
-  component CommitRow: Item {
-    id: commitRow
-    readonly property var entry: parent ? parent.modelData : null
-    width: parent ? parent.width : 0
-    height: commitLabel.implicitHeight + Style.space(6)
-    SmallLabel {
-      id: commitLabel
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      anchors.right: commitCount.left
-      anchors.rightMargin: Style.space(8)
-      anchors.bottom: parent.bottom
-      text: commitRow.entry ? Model.joinParts([commitRow.entry.sha, commitRow.entry.title]) : ""
-    }
-    SmallLabel {
-      id: commitCount
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.bottom: parent.bottom
-      text: commitRow.entry ? strings.tn("commit.workflows", commitRow.entry.count).arg(commitRow.entry.count) : ""
-    }
-  }
-
-  component RunRow: CursorSurface {
-    id: runRow
-    readonly property var entry: parent ? parent.modelData : null
-    readonly property var run: entry ? entry.run : null
-    readonly property var summary: entry ? entry.summary : null
-    readonly property bool showsJobs: !!summary && summary.total > 0 && !!run && run.status !== "queued"
-    // Its workflow's recent durations, per list page rather than per clock tick.
-    readonly property var samples: run && run.status === "in_progress" && root.service
-      ? Model.durations(root.service.pages[run.repo] || []) : []
-    width: parent ? parent.width : 0
-    // From its lines' text rather than the Column's height, which is only laid
-    // out a frame later: the panel scrolls by row heights right after a rebuild.
-    height: nameLabel.implicitHeight + whereLabel.implicitHeight + lines.spacing + Style.space(10)
-    foreground: root.foreground
-    accent: root.accent
-    hasCursor: root.cursorActive && !!entry && root.cursorKey === entry.key
-
-    Rectangle {
-      visible: !!runRow.entry && runRow.entry.watched
-      anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-      width: Style.space(2)
-      color: root.accent
-    }
-
-    StatusGlyph {
-      id: statusGlyph
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      anchors.top: parent.top
-      anchors.topMargin: Style.space(5)
-      display: runRow.entry ? runRow.entry.display : ""
-    }
-
-    Column {
-      id: lines
-      anchors.left: statusGlyph.right
-      anchors.leftMargin: Style.space(8)
-      anchors.right: bell.left
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
-
-      Item {
-        width: parent.width
-        height: nameLabel.implicitHeight
-        PlainLabel {
-          id: nameLabel
-          anchors.left: parent.left
-          anchors.right: meter.left
-          anchors.rightMargin: Style.space(8)
-          text: runRow.run ? runRow.run.name : ""
-        }
-        Row {
-          id: meter
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(8)
-          SegmentBar {
-            anchors.verticalCenter: parent.verticalCenter
-            visible: runRow.showsJobs
-            segments: runRow.summary ? runRow.summary.segments : []
-          }
-          SmallLabel {
-            anchors.verticalCenter: parent.verticalCenter
-            visible: text !== ""
-            color: runRow.run && runRow.run.status === "waiting" ? root.warning : root.dim
-            text: {
-              if (!runRow.run) return ""
-              if (runRow.run.status === "waiting") return strings.t("run.waiting")
-              if (runRow.run.status !== "in_progress") return strings.t("run.queued")
-              return runRow.showsJobs ? runRow.summary.finished + "/" + runRow.summary.total : ""
-            }
-          }
-          PlainLabel {
-            anchors.verticalCenter: parent.verticalCenter
-            text: runRow.run ? Model.clock(root.nowMs - runRow.run.started) : ""
-          }
-        }
-      }
-
-      Row {
-        width: parent.width
-        spacing: Style.space(6)
-        SmallLabel {
-          id: failedLabel
-          visible: !!runRow.entry && runRow.entry.failing
-          color: root.urgent
-          width: Math.min(implicitWidth, parent.width * 0.6)
-          text: runRow.summary && runRow.summary.failed.length > 0
-            ? strings.t("run.failedJob").arg(runRow.summary.failed[0]) : ""
-        }
-        SmallLabel {
-          id: whereLabel
-          width: parent.width - (failedLabel.visible ? failedLabel.width + parent.spacing : 0)
-          text: {
-            var run = runRow.run
-            if (!run) return ""
-            var who = Model.isMine(run, root.st.me) ? strings.t("run.you") : run.actor
-            var left = runRow.entry.failing ? strings.tn("run.jobsLeft", runRow.summary.left).arg(runRow.summary.left) : who
-            var eta = run.status === "in_progress" ? Model.estimate(run, runRow.samples, root.nowMs) : null
-            var time = !eta ? "" : strings.t(eta.over ? "run.over" : "run.left").arg(Model.roughly(eta.remainingMs))
-            return Model.joinParts([run.branch, left, time])
-          }
-        }
-      }
-    }
-
-    PlainLabel {
-      id: bell
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(16)
-      horizontalAlignment: Text.AlignHCenter
-      elide: Text.ElideNone
-      font.pixelSize: Style.font.icon
-      color: runRow.entry && runRow.entry.watched ? root.accent : root.dim
-      text: runRow.entry && runRow.entry.watched ? Model.GLYPHS.bell : Model.GLYPHS.bellOff
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      acceptedButtons: Qt.LeftButton | Qt.RightButton
-      cursorShape: Qt.PointingHandCursor
-      onPositionChanged: if (runRow.entry) root.pointAt(runRow.entry.key)
-      onClicked: function(mouse) {
-        if (!runRow.entry) return
-        root.pointAt(runRow.entry.key)
-        if (mouse.button === Qt.RightButton) root.toggleExpanded(runRow.run)
-        else root.activate(runRow.entry)
-      }
     }
   }
 
@@ -628,8 +439,31 @@ Panel {
   }
 
   Component { id: headerRowComponent; HeaderRow {} }
-  Component { id: commitRowComponent; CommitRow {} }
-  Component { id: runRowComponent; RunRow {} }
+  Component {
+    id: runCardComponent
+    RunCard {
+      readonly property var entry: parent ? parent.modelData : null
+      width: parent ? parent.width : 0
+      run: entry ? entry.run : null
+      summary: entry ? entry.summary : null
+      page: entry && root.service ? root.service.pages[entry.run.repo] || [] : []
+      watched: !!entry && entry.watched
+      hasCursor: root.cursorActive && !!entry && root.cursorKey === entry.key
+      showPictures: root.opened
+      turning: root.opened
+      nowMs: root.nowMs
+      foreground: root.foreground
+      dim: root.dim
+      urgent: root.urgent
+      accent: root.accent
+      warning: root.warning
+      fontFamily: root.fontFamily
+      onPointed: if (entry) root.pointAt(entry.key)
+      onActivated: root.activate(entry)
+      onExpandToggled: if (run) root.toggleExpanded(run)
+      onOpenRequested: function(url) { root.openUrl(url) }
+    }
+  }
   Component {
     id: detailRowComponent
     RunDetail {
@@ -640,6 +474,7 @@ Panel {
       branch: root.defaultBranch
       selectedJobId: root.shownJobId
       nowMs: root.nowMs
+      turning: root.opened
       foreground: root.foreground
       dim: root.dim
       urgent: root.urgent
@@ -660,8 +495,7 @@ Panel {
 
   function componentFor(type) {
     if (type === "header") return headerRowComponent
-    if (type === "commit") return commitRowComponent
-    if (type === "run") return runRowComponent
+    if (type === "run") return runCardComponent
     if (type === "detail") return detailRowComponent
     if (type === "actions") return actionsRowComponent
     if (type === "recent") return recentRowComponent
@@ -883,7 +717,7 @@ Panel {
           id: flick
           visible: root.rows.length > 0
           width: parent.width
-          height: visible ? Math.min(contentHeight, Style.space(root.detailRow ? 640 : 440)) : 0
+          height: visible ? Math.min(contentHeight, Style.space(root.detailRow ? 640 : 560)) : 0
           contentWidth: width
           contentHeight: rowColumn.implicitHeight
           clip: true

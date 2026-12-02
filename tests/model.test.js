@@ -6,33 +6,8 @@ const {load, root} = require('./load.js');
 
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
 const Model = load('Model.js');
+const {plain, NOW, repo, iso, run, done} = require('./runs.js');
 
-// vm objects have another realm's prototypes, which deepEqual treats as different.
-const plain = value => JSON.parse(JSON.stringify(value));
-
-const NOW = Date.parse('2026-11-05T12:00:00Z');
-const repo = 'acme/app';
-const iso = ms => new Date(ms).toISOString();
-
-function run(id, fields = {}) {
-  return Model.normalizeRun({
-    id,
-    name: 'CI',
-    status: 'in_progress',
-    conclusion: null,
-    branch: 'main',
-    actor: 'teammate',
-    trigger: 'teammate',
-    url: `https://github.com/${repo}/actions/runs/${id}`,
-    created: iso(NOW - 600000),
-    started: iso(NOW - 600000),
-    updated: iso(NOW - 1000),
-    attempt: 1,
-    ...fields,
-  }, repo);
-}
-
-const done = (id, conclusion, fields = {}) => run(id, {status: 'completed', conclusion, ...fields});
 const ctx = (extra = {}) => ({now: NOW, me: 'ben', autoWatchMine: true, ...extra});
 
 function subscribed(rule = 'watched') {
@@ -169,6 +144,9 @@ test('a big run comes back small, with each failed or running step kept', {skip:
   for (const kept of summary.jobs) {
     assert.equal(kept.stepTotal, 200);
     assert.equal(kept.steps.length, 60);
+    // Counted over every step, not only the 60 kept.
+    assert.equal(kept.stepsDone, kept.state === 'failed' ? 200 : 199);
+    assert.equal(kept.stepNow, kept.state === 'failed' ? '' : `${name} 151`);
     assert.ok(kept.steps.some(step => step.number === 151 && (step.state === 'failed' || step.state === 'active')));
   }
   // Short jobs come over whole.
@@ -176,6 +154,73 @@ test('a big run comes back small, with each failed or running step kept', {skip:
     {input: JSON.stringify({total_count: 1, jobs: [{...job(1, 3, 'failure'), steps: job(1, 3, 'failure').steps.slice(0, 5)}]}), encoding: 'utf8'}).stdout);
   assert.equal(small.jobs[0].stepTotal, 5);
   assert.equal(small.jobs[0].steps.length, 5);
+});
+
+test('a run brings its commit\'s first line, its own pull request and its actor\'s avatar', {skip: !jq && 'no jq'}, () => {
+  const raw = (fields = {}) => ({
+    id: 7, name: 'CI', display_title: 'Fix the login', status: 'in_progress', head_branch: 'main',
+    head_sha: 'a'.repeat(40), repository: {id: 11},
+    actor: {login: 'mira', avatar_url: 'https://avatars.githubusercontent.com/u/42?v=4'},
+    head_commit: {message: 'Merge pull request #278 from mira/login\r\n\nLong body'},
+    pull_requests: [{number: 31, base: {repo: {id: 99}}}, {number: 30, base: {repo: {id: 11}}}],
+    ...fields,
+  });
+  const filter = (request, input) => {
+    const out = require('node:child_process').spawnSync(jq, ['-c', request.jq], {input: JSON.stringify(input), encoding: 'utf8'});
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const through = value => Model.normalizeRuns(filter(Model.listRequest(repo), {workflow_runs: [value]}), repo)[0];
+  const one = through(raw());
+  assert.equal(one.commit, 'Merge pull request #278 from mira/login');
+  // A pull request into another repo, as a fork's run can list, does not count.
+  assert.equal(one.pr, 30);
+  assert.equal(one.avatar, 'https://avatars.githubusercontent.com/u/42?v=4&s=40');
+  // None into this repo: the merge commit names it.
+  assert.equal(through(raw({pull_requests: [{number: 31, base: {repo: {id: 99}}}]})).pr, 278);
+  const bare = through(raw({head_commit: null, pull_requests: null, actor: null}));
+  assert.equal(bare.commit, '');
+  assert.equal(bare.pr, 0);
+  assert.equal(bare.avatar, '');
+  assert.equal(through(raw({head_commit: {message: 7}})).commit, '');
+  // A huge one-line message comes over short.
+  assert.equal(through(raw({head_commit: {message: 'x'.repeat(100000)}})).commit.length, 200);
+  // A squashed title too long to show whole still names its pull request.
+  const squashed = length => through(raw({head_commit: {message: `${'x'.repeat(length)} (#278)\n\nbody`}, pull_requests: []}));
+  assert.equal(squashed(201).commit.length, 200);
+  assert.equal(squashed(201).pr, 278);
+  assert.equal(squashed(400).pr, 278);
+  // jq keeps the tail in characters, which can be twice as many UTF-16 units.
+  const wide = through(raw({head_commit: {message: `${'\u{1F98A}'.repeat(400)} (#278)`}, pull_requests: []}));
+  assert.equal(wide.pr, 278);
+  // A single run comes over the same as one in a list.
+  const alone = raw({head_commit: {message: `${'x'.repeat(201)} (#278)`}, pull_requests: []});
+  assert.deepEqual(plain(Model.normalizeRun(filter(Model.runRequest(repo, 7), alone), repo)), plain(through(alone)));
+  assert.equal(through(alone).pr, 278);
+});
+
+test('a pull request number is a positive integer, else the one the commit names', () => {
+  const pr = (value, commit = '') => run(1, {pr: value, commit, commitEnd: commit.slice(-16)}).pr;
+  assert.equal(pr(278), 278);
+  for (const bad of [0, -3, 1.5, '12', 2 ** 60, null]) assert.equal(pr(bad), 0, String(bad));
+  assert.equal(pr(null, 'Merge pull request #278 from someone/branch'), 278);
+  assert.equal(pr(null, 'Show order totals with tax (#91)'), 91);
+  assert.equal(pr(12, 'Show order totals with tax (#91)'), 12);
+  for (const other of ['Fixes #91 in the parser', 'Merge pull request from x', 'Revert (#91) and more',
+    'Merge pull request #1234567890 from x', 'merge pull request #4'])
+    assert.equal(pr(null, other), 0, other);
+});
+
+test('only avatars on GitHub\'s own avatar host load, at a small size', () => {
+  const avatar = value => Model.avatarUrl(value);
+  assert.equal(avatar('https://avatars.githubusercontent.com/u/42?v=4'), 'https://avatars.githubusercontent.com/u/42?v=4&s=40');
+  assert.equal(avatar('https://avatars.githubusercontent.com/u/42'), 'https://avatars.githubusercontent.com/u/42?s=40');
+  for (const bad of ['http://avatars.githubusercontent.com/u/42', 'https://avatars.githubusercontent.com.evil.test/u/42',
+    'https://evil.test/u/42', 'https://avatars.githubusercontent.com/u/42?v=4&s=9999', 'https://avatars.githubusercontent.com/u/x',
+    'https://avatars.githubusercontent.com/u/42/../../x', 'https://avatars.githubusercontent.com/u/42\n', 'file:///etc/passwd',
+    `https://avatars.githubusercontent.com/u/${'1'.repeat(300)}`, 42, null])
+    assert.equal(avatar(bad), '', String(bad));
+  assert.equal(run(1, {avatar: 'https://evil.test/a.png'}).avatar, '');
 });
 
 test('kept baselines are bounded and leave with their repo', () => {
@@ -242,7 +287,6 @@ test('job summary counts finished, failed and remaining jobs', () => {
     {name: 'c', status: 'in_progress', conclusion: null},
     {name: 'd', status: 'queued', conclusion: null},
   ]});
-  assert.deepEqual(plain(summary.segments), ['done', 'failed', 'active', 'idle']);
   assert.equal(summary.finished, 2);
   assert.equal(summary.left, 2);
   assert.deepEqual(plain(summary.failed), ['b']);
@@ -278,6 +322,21 @@ test('jobs keep their id and steps, bounded and validated', () => {
   assert.deepEqual(plain(job.steps[6]), {number: 7, name: '<b>x</b>', status: '', conclusion: '', started: 0, completed: 0, state: 'idle'});
   // The first failed step is still what a notification names.
   assert.equal(job.step, 'step 3');
+  // Without counts from GitHub, they come from the steps there are.
+  assert.equal(job.stepsDone, 77);
+  assert.equal(job.stepNow, 'step 5');
+  assert.equal(lint.stepsDone, 0);
+  assert.equal(lint.stepNow, '');
+});
+
+test('step counts from GitHub are bounded by the steps there are', () => {
+  const counted = fields => Model.jobSummary({jobs: [{name: 'x', status: 'in_progress', stepTotal: 15, ...fields}]}).jobs[0];
+  assert.equal(counted({stepsDone: 7}).stepsDone, 7);
+  assert.equal(counted({stepsDone: 99}).stepsDone, 15);
+  assert.equal(counted({stepsDone: -2}).stepsDone, 0);
+  assert.equal(counted({stepsDone: 'many'}).stepsDone, 0);
+  assert.equal(counted({stepNow: 'Run <b>tests</b>\n'}).stepNow, 'Run <b>tests</b>');
+  assert.equal(counted({stepNow: 'x'.repeat(500)}).stepNow.length, 200);
 });
 
 test('a job with more than 60 steps keeps the 60 around its failed one', () => {
@@ -294,15 +353,6 @@ test('a job with more than 60 steps keeps the 60 around its failed one', () => {
   assert.equal(Model.jobSummary({jobs: [{steps}]}).jobs[0].steps.at(-1).state, 'active');
   steps[60] = {...steps[60], status: 'completed', conclusion: 'success'};
   assert.equal(Model.jobSummary({jobs: [{steps}]}).jobs[0].steps[0].number, 1);
-});
-
-test('a failure in a huge matrix still shows in the compressed blocks', () => {
-  const states = Array(100).fill('done');
-  states[57] = 'failed';
-  const out = Model.segments(states, 14);
-  assert.equal(out.length, 14);
-  assert.equal(out.filter(state => state === 'failed').length, 1);
-  assert.equal(Model.segments(['done', 'idle'], 14).length, 2);
 });
 
 test('clicking watches a run, clicking again stops and stays stopped', () => {
@@ -486,80 +536,6 @@ test('watched runs that aged out of the fetched page stay listed', () => {
   const watched = {[`${repo}#1`]: {}};
   const merged = Model.mergeActive(previous, [run(3), done(4, 'success')], watched);
   assert.deepEqual(plain(merged.map(item => item.id)), [3, 1]);
-});
-
-test('rows are grouped by repo and Mine narrows them', () => {
-  let state = Model.addRepo(Model.addRepo(Model.emptyState(), repo), 'acme/other');
-  state.me = 'ben';
-  const live = {[repo]: [run(1, {actor: 'ben'}), run(2)], 'acme/other': [Model.normalizeRun({id: 3, status: 'queued'}, 'acme/other')]};
-  assert.deepEqual(plain(Model.runRows(state, live, {}, '').map(row => row.type)), ['header', 'run', 'run', 'header', 'run']);
-  state = {...state, mineOnly: true};
-  assert.deepEqual(plain(Model.runRows(state, live, {}, '').map(row => row.key)), [`header:${repo}`, `${repo}#1`]);
-  // A run you clicked is yours to see, whoever started it.
-  state = Model.toggleWatch(state, run(2));
-  assert.equal(Model.runRows(state, live, {}, '').length, 3);
-});
-
-test('runs of one commit sit together under a row naming it', () => {
-  const a = 'a'.repeat(40);
-  const b = 'b'.repeat(40);
-  let state = Model.addRepo(Model.emptyState(), repo);
-  const runs = [
-    run(1, {sha: a, title: 'Fix the login', name: 'CI'}), run(2, {sha: b}), run(3, {sha: a, name: 'Deploy'}),
-    run(4), run(5), run(6, {sha: a, name: 'Lint'}),
-  ];
-  const rows = Model.runRows(state, {[repo]: runs}, {}, `${repo}#3`);
-  assert.deepEqual(plain(rows.map(row => row.key)), [
-    `header:${repo}`, `commit:${repo}@${a}`, `${repo}#1`, `${repo}#3`, `${repo}#3:detail`, `${repo}#3:actions`, `${repo}#6`,
-    `${repo}#2`, `${repo}#4`, `${repo}#5`,
-  ]);
-  assert.deepEqual(plain({...rows[1], key: undefined}), {type: 'commit', sha: 'aaaaaaa', title: 'Fix the login', count: 3});
-  assert.equal(rows[0].count, '6');
-  // A commit with one run, or runs with no commit, look as they always did.
-  const plainRows = Model.runRows(state, {[repo]: [run(2, {sha: b}), run(4), run(5)]}, {}, '');
-  assert.deepEqual(plain(plainRows.map(row => row.type)), ['header', 'run', 'run', 'run']);
-  // Watching stays per run.
-  state = Model.toggleWatch(state, runs[0]);
-  assert.deepEqual(plain(Model.runRows(state, {[repo]: runs}, {}, '').filter(row => row.watched).map(row => row.key)), [`${repo}#1`]);
-});
-
-test('a failing job marks the run row and opening a run adds its details', () => {
-  const state = Model.addRepo(Model.emptyState(), repo);
-  const key = `${repo}#1`;
-  const summary = Model.jobSummary({jobs: [{name: 'x', status: 'completed', conclusion: 'failure'}]});
-  const rows = Model.runRows(state, {[repo]: [run(1)]}, {[key]: summary}, key);
-  assert.deepEqual(plain(rows.map(row => row.type)), ['header', 'run', 'detail', 'actions']);
-  assert.equal(rows[1].display, 'failed');
-  assert.equal(rows[2].summary, summary);
-});
-
-test('repo search finds your repos, hides subscribed ones and accepts a full name', () => {
-  const state = Model.addRepo(Model.emptyState(), 'acme/app');
-  const choices = ['acme/app', 'acme/api', 'other/thing'];
-  assert.deepEqual(plain(Model.repoRows(state, choices, 'acme', {}).map(row => row.repo)), ['acme/api']);
-  assert.deepEqual(plain(Model.repoRows(state, choices, 'x/y', {}).map(row => row.repo)), ['x/y']);
-  assert.deepEqual(plain(Model.repoRows(state, choices, 'acme/app', {})), []);
-  assert.deepEqual(plain(Model.repoRows(state, [], '', {'acme/app': 'notfound'})[0].error), 'notfound');
-});
-
-test('bar state picks the most urgent thing', () => {
-  const base = {unseen: 0, waiting: 0, problem: '', active: 0, watchedActive: 0};
-  const state = input => Model.barState({...base, ...input}).state;
-  assert.equal(state({}), 'quiet');
-  assert.equal(state({active: 5}), 'running');
-  assert.equal(state({active: 5, watchedActive: 1}), 'watching');
-  assert.equal(state({active: 5, problem: 'network'}), 'problem');
-  assert.equal(state({active: 5, waiting: 1, problem: 'network'}), 'waiting');
-  assert.equal(state({active: 5, waiting: 1, unseen: 2}), 'failed');
-  assert.equal(Model.barState({...base, unseen: 2}).count, 2);
-});
-
-test('the bar label stays a single glyph when vertical or empty', () => {
-  const running = {state: 'running', count: 5};
-  assert.equal(Model.barLabel(running, true), Model.GLYPHS.idle);
-  assert.equal(Model.barLabel({state: 'quiet', count: 0}, false), Model.GLYPHS.idle);
-  assert.equal(Model.barLabel(running, false), `${Model.GLYPHS.idle} 5`);
-  assert.equal(Model.barLabel({state: 'watching', count: 5}, false), `${Model.GLYPHS.idle} 5 ${Model.GLYPHS.bell}`);
 });
 
 test('times read as you would expect', () => {
